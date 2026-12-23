@@ -7,6 +7,7 @@ import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { CanvasError } from "@github/copilot-sdk/extension";
+import { acquireAzureCliToken } from "./azure-cli-auth.mjs";
 import {
     AGENCY_AUTH_ENABLED,
     DEFAULT_FEATURE_FLAGS,
@@ -90,6 +91,8 @@ const AZUREAUTH_TIMEOUT_MINUTES = "15";
 // while this side kills it after ten seconds.
 const AZUREAUTH_SILENT_TIMEOUT_MINUTES = "1";
 const AZUREAUTH_SILENT_TIMEOUT_MS = 10 * 1000;
+// Fork default: on for Linux; set AZURE_DEVOPS_CANVAS_AZURE_CLI_AUTH=0 in the host environment to opt out.
+const AZURE_CLI_AUTH_ENABLED = process.platform === "linux" && process.env.AZURE_DEVOPS_CANVAS_AZURE_CLI_AUTH !== "0";
 const AZURE_DEVOPS_RESOURCE_ID = "499b84ac-1321-427f-aa17-267ca6975798";
 const AZURE_AUTHORITY = "https://login.microsoftonline.com/common/oauth2/v2.0";
 const AZURE_PUBLIC_CLIENT_ID = "04b07795-8ddb-461a-bbee-02f9e1bf7b46";
@@ -113,6 +116,9 @@ let activeWorkItemTypeIconRequests = 0;
 let activePullRequestCommentCountRequests = 0;
 let azureAuthTokenCache = null;
 let browserTokenCache = null;
+let azureCliTokenCache = null;
+let azureCliAuthAttempt = null;
+let azureCliAuthAttempted = false;
 let silentAgencyAuthAttempt = null;
 // Bumped on sign-out so a sign-in still in flight cannot write its result
 // afterwards. Sign-in work outlives the request that started it.
@@ -662,6 +668,69 @@ function startSilentAgencyAuth(entry) {
     return authProcess;
 }
 
+async function logAzureCliAuth(message) {
+    try {
+        await copilotSession?.log?.(`Azure DevOps canvas: ${message}`);
+    } catch {
+        // A logging failure must not change the auth outcome.
+    }
+}
+
+function finishAzureCliAuth(process, status, output) {
+    Object.assign(process, { status, output, completedAt: new Date().toISOString() });
+}
+
+function stopAzureCliAuth() {
+    azureCliAuthAttempted = true;
+    azureCliTokenCache = null;
+    if (azureCliAuthAttempt) {
+        const { process, cancel } = azureCliAuthAttempt;
+        azureCliAuthAttempt = null;
+        finishAzureCliAuth(process, "failed", "Automatic Azure CLI sign-in was cancelled.");
+        cancel();
+    }
+}
+
+function startSilentAzureCliAuth(entry) {
+    if (browserTokenCache || (entry.authProcess?.status === "running" && entry.authProcess.mode !== "silent")) {
+        return null;
+    }
+    if (azureCliAuthAttempt) {
+        entry.authProcess = azureCliAuthAttempt.process;
+        return entry.authProcess;
+    }
+    if (azureCliAuthAttempted) {
+        return null;
+    }
+
+    azureCliAuthAttempted = true;
+    const process = {
+        provider: "azure-cli",
+        mode: "silent",
+        status: "running",
+        output: "Restoring sign-in with Azure CLI.",
+        startedAt: new Date().toISOString(),
+        completedAt: "",
+    };
+    entry.authProcess = process;
+    const { result, cancel } = acquireAzureCliToken(AZURE_DEVOPS_RESOURCE_ID);
+    const attempt = { process, cancel };
+    azureCliAuthAttempt = attempt;
+    const complete = ({ token, failure }) => {
+        if (azureCliAuthAttempt !== attempt) return;
+        azureCliAuthAttempt = null;
+        if (token) {
+            azureCliTokenCache = token;
+            finishAzureCliAuth(process, "succeeded", "Signed in with Azure CLI.");
+        } else {
+            finishAzureCliAuth(process, "failed", "Automatic Azure CLI sign-in was unavailable. Sign in with Microsoft.");
+            void logAzureCliAuth(`silent Azure CLI sign-in unavailable (${failure}).`);
+        }
+    };
+    void result.then(complete, () => complete({ failure: "token command failed" }));
+    return process;
+}
+
 async function requestMicrosoftToken(params) {
     const body = new URLSearchParams({
         client_id: AZURE_PUBLIC_CLIENT_ID,
@@ -739,7 +808,16 @@ async function getAuthState() {
             azureAuthDiscovery: effectiveAgencyAuthDiscovery(),
         };
     } catch {
-        // Fall through to an explicitly acquired AzureAuth token.
+        // Fall through to the other available sign-in methods.
+    }
+    if (azureCliTokenCache?.expiresAt > Date.now()) {
+        return {
+            isAuthenticated: true,
+            authType: "azure-cli",
+            source: "azure-cli",
+            expiresAt: azureCliTokenCache.expiresAt,
+            azureAuthDiscovery: effectiveAgencyAuthDiscovery(),
+        };
     }
     if (!AGENCY_AUTH_ENABLED) {
         return {
@@ -771,6 +849,7 @@ async function startMicrosoftAuth(entry) {
     if (entry.authProcess?.status === "running") {
         return entry.authProcess;
     }
+    stopAzureCliAuth();
 
     const pkce = createPkcePair();
     const generation = authGeneration;
@@ -938,6 +1017,7 @@ async function signOutAuth(entry) {
     // this point. Without it an abandoned sign-in repopulates the token cache and
     // recreates the marker, undoing the sign-out with no signal to the user.
     authGeneration += 1;
+    stopAzureCliAuth();
     // Clearing the marker is what makes sign-out stick. Leaving it would let the
     // next canvas load silently re-acquire a token and sign the user straight
     // back in, which reads as the sign-out button not working.
@@ -1069,14 +1149,31 @@ async function getRequestToken() {
     try {
         return { ...(await getBrowserOAuthAccessToken()), cache: "browser-oauth" };
     } catch (error) {
+        if (azureCliTokenCache) {
+            if (azureCliTokenCache.expiresAt > Date.now()) {
+                return { ...azureCliTokenCache, cache: "azure-cli" };
+            }
+            azureCliTokenCache = null;
+            void logAzureCliAuth("Azure CLI sign-in expired.");
+            throw new CanvasError("azure_devops_authentication_rejected", "Azure CLI sign-in expired. Sign in with Microsoft.");
+        }
         if (!AGENCY_AUTH_ENABLED) {
+            if (AZURE_CLI_AUTH_ENABLED && azureCliAuthAttempted && !browserTokenCache) {
+                throw new CanvasError("azure_devops_authentication_rejected", "Azure DevOps sign-in is unavailable. Sign in with Microsoft.");
+            }
             throw error;
         }
         return { ...(await getAzureAuthAccessToken()), cache: "azureauth" };
     }
 }
 
-function authHeaders(token, extraHeaders = {}) {
+function authHeaders(token, url, extraHeaders = {}) {
+    if (token.cache === "azure-cli" && (
+        url.protocol !== "https:" || url.port ||
+        (url.hostname !== "dev.azure.com" && !url.hostname.endsWith(".visualstudio.com"))
+    )) {
+        throw new CanvasError("azure_devops_invalid_organization", "Azure CLI sign-in requires an HTTPS Azure DevOps URL.");
+    }
     return {
         Accept: "application/json",
         Authorization: `Bearer ${token.accessToken}`,
@@ -1086,10 +1183,6 @@ function authHeaders(token, extraHeaders = {}) {
         "X-TFS-FedAuthRedirect": "Suppress",
         ...extraHeaders,
     };
-}
-
-async function makeAuthHeaders(extraHeaders = {}) {
-    return authHeaders(await getRequestToken(), extraHeaders);
 }
 
 function landedOnSignInPage(response) {
@@ -1107,6 +1200,15 @@ function landedOnSignInPage(response) {
 // so the auth state reports signed out and the UI offers sign-in again. Only the
 // token is dropped: the AzureAuth marker and connection preference are kept.
 function rejectAuthentication(response, token) {
+    const error = new CanvasError("azure_devops_authentication_rejected", "Azure DevOps did not accept the sign-in. Sign in again.");
+    if (token.cache === "azure-cli") {
+        if (azureCliTokenCache?.accessToken === token.accessToken) {
+            azureCliTokenCache = null;
+            // Parallel requests can fail with the same token; report it once.
+            void logAzureCliAuth(`Azure DevOps rejected Azure CLI sign-in (HTTP ${response.status}).`);
+        }
+        return error;
+    }
     const claims = parseJwtPayload(token.accessToken) || {};
     const resourceTenant = normalizeString(response.headers?.get?.("x-vss-resourcetenant"));
     void copilotSession?.log?.(
@@ -1120,14 +1222,17 @@ function rejectAuthentication(response, token) {
     if (token.cache === "azureauth" && azureAuthTokenCache?.accessToken === token.accessToken) {
         azureAuthTokenCache = null;
     }
-    return new CanvasError("azure_devops_authentication_rejected", "Azure DevOps did not accept the sign-in. Sign in again.");
+    return error;
+}
+
+function isAuthenticationRejection(response) {
+    // A valid sign-in outside the organization also gets a 401, but Azure DevOps
+    // names that caller in x-vss-userdata. Only an unidentified 401 is a refused token.
+    return (response.status === 401 && !response.headers?.get?.("x-vss-userdata")) || landedOnSignInPage(response);
 }
 
 async function readAzureDevOpsJson(response, token) {
-    // A valid sign-in outside the organization also gets a 401, but Azure DevOps
-    // names that caller in x-vss-userdata. Only an unidentified 401 is a refused token.
-    const anonymous = response.status === 401 && !response.headers?.get?.("x-vss-userdata");
-    if (anonymous || landedOnSignInPage(response)) {
+    if (isAuthenticationRejection(response)) {
         throw rejectAuthentication(response, token);
     }
     const text = await response.text();
@@ -1146,7 +1251,8 @@ async function readAzureDevOpsJson(response, token) {
     }
     if (!response.ok) {
         const message = data?.message || data?.error?.message || response.statusText || "Azure DevOps request failed.";
-        throw new CanvasError("azure_devops_request_failed", `${response.status} ${message}`);
+        const detail = token.cache === "azure-cli" ? String(message).replaceAll(token.accessToken, "[redacted]") : message;
+        throw new CanvasError("azure_devops_request_failed", `${response.status} ${detail}`);
     }
     return data;
 }
@@ -1168,7 +1274,7 @@ async function fetchJson(config, path, options = {}) {
     const token = await getRequestToken();
     const response = await fetch(url, {
         method: options.method || "GET",
-        headers: authHeaders(token, options.headers),
+        headers: authHeaders(token, url, options.headers),
         body: options.body,
     });
     return readAzureDevOpsJson(response, token);
@@ -1176,12 +1282,16 @@ async function fetchJson(config, path, options = {}) {
 
 async function fetchImageDataUri(config, path, options = {}) {
     const url = buildApiUrl(config, path, options.params, options.apiVersion);
+    const token = await getRequestToken();
     const response = await fetch(url, {
-        headers: await makeAuthHeaders({
+        headers: authHeaders(token, url, {
             Accept: "image/svg+xml,image/png",
             ...options.headers,
         }),
     });
+    if (token.cache === "azure-cli" && isAuthenticationRejection(response)) {
+        throw rejectAuthentication(response, token);
+    }
     if (!response.ok) {
         throw new CanvasError(
             "azure_devops_request_failed",
@@ -1306,7 +1416,8 @@ async function fetchImage(config, value, kind) {
     const imageTypes = ["image/png", "image/jpeg", "image/gif", "image/webp"];
     if (kind === "attachment") imageTypes.push("image/bmp");
     const failure = (suffix, message) => new CanvasError(`azure_devops_${kind}_${suffix}`, message);
-    const headers = await makeAuthHeaders({ Accept: imageTypes.join(",") });
+    const token = await getRequestToken();
+    const headers = authHeaders(token, imageUrl, { Accept: imageTypes.join(",") });
     let response = await fetch(imageUrl, { headers, redirect: "manual" });
     if ([301, 302, 303, 307, 308].includes(response.status)) {
         const location = normalizeString(response.headers.get("location"));
@@ -1315,6 +1426,9 @@ async function fetchImage(config, value, kind) {
         }
         const redirectUrl = validateImageUrl(config, new URL(location, imageUrl).href, kind);
         response = await fetch(redirectUrl, { headers, redirect: "manual" });
+    }
+    if (token.cache === "azure-cli" && isAuthenticationRejection(response)) {
+        throw rejectAuthentication(response, token);
     }
     if (!response.ok) {
         throw failure("failed", `Azure DevOps ${label} request failed with ${response.status}.`);
@@ -4514,7 +4628,7 @@ async function fetchVsspsJson(path, params = {}) {
         }
     }
     const token = await getRequestToken();
-    const response = await fetch(url, { headers: authHeaders(token) });
+    const response = await fetch(url, { headers: authHeaders(token, url) });
     return readAzureDevOpsJson(response, token);
 }
 
@@ -4924,10 +5038,10 @@ async function handleApi(entry, req, res, url) {
             validateApiRequest(entry, req, { requireNonce: false });
             const config = await getEffectiveConfig(entry.input);
             // Snapshot the just-started process before reading the rest of the
-            // configuration. A fast AzureAuth cache may finish during those reads;
+            // configuration. A warm CLI cache may finish during those reads;
             // returning the running snapshot still makes the client poll once and
             // obtain an auth state that is consistent with the terminal process.
-            const silentAuthProcess = startSilentAgencyAuth(entry);
+            const silentAuthProcess = AZURE_CLI_AUTH_ENABLED ? startSilentAzureCliAuth(entry) : startSilentAgencyAuth(entry);
             const authProcess = silentAuthProcess ? { ...silentAuthProcess } : null;
             const auth = await getAuthState();
             const branch = await getCurrentBranch();

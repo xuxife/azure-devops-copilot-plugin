@@ -581,6 +581,22 @@ test("failed silent AzureAuth ends at the sign-in chooser", describeDom, async (
     );
 });
 
+test("failed silent Azure CLI sign-in shows Microsoft sign-in and keeps Agency hidden", describeDom, async () => {
+    const { window } = await boot({
+        configAuthProcess: { provider: "azure-cli", mode: "silent", status: "running" },
+        authStatus: {
+            authProcess: { provider: "azure-cli", mode: "silent", status: "failed" },
+            auth: { isAuthenticated: false, authType: "none", azureAuthDiscovery: { selected: "" } },
+        },
+    });
+    const { document } = window;
+    assert.equal(document.getElementById("startupSplash").hidden, true);
+    assert.equal(document.getElementById("signInSplash").hidden, false);
+    assert.equal(document.getElementById("canvasContent").hidden, true);
+    assert.equal(document.getElementById("signInAgencyButton").hidden, true);
+    assert.equal(document.getElementById("signInMicrosoftButton").disabled, false);
+});
+
 test("Home starts as the visible, stable first tab", describeDom, async () => {
     const { window } = await boot();
     assert.deepEqual(titles(window), ["Home"]);

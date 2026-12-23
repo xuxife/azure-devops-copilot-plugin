@@ -5,12 +5,14 @@
 // token acquisition deterministically without a real azureauth install.
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { createServer, request } from "node:http";
 import { readFile } from "node:fs/promises";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import test from "node:test";
 import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
+import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { SyntheticModule, SourceTextModule, createContext } from "node:vm";
@@ -20,18 +22,24 @@ const serverPath = new URL("./canvas-server.mjs", import.meta.url);
 
 // canvas-server.mjs pulls in ./common.mjs, ./pull-request.mjs and ./work-item.mjs,
 // so relative specifiers are linked recursively rather than stubbed.
-async function loadCanvasServer({ execFileImpl, existsSyncImpl, readdirSyncImpl, homedirImpl, fetchImpl = fetch, platform = "linux", env = {}, browserTokenForTest = null }) {
+async function loadCanvasServer({
+    execFileImpl, existsSyncImpl, readdirSyncImpl, homedirImpl, fetchImpl = fetch, platform = "linux",
+    // Upstream tests keep upstream auth behavior; the Azure CLI harness passes its own env.
+    env = { AZURE_DEVOPS_CANVAS_AZURE_CLI_AUTH: "0" }, browserTokenForTest = null, spawnImpl = () => ({ unref() {} }), killImpl, setTimeoutImpl = setTimeout,
+    dateImpl = Date,
+}) {
     const processStub = {
         platform,
         env,
+        kill: killImpl,
         cwd: () => process.cwd(),
         nextTick: process.nextTick.bind(process),
     };
-    const context = createContext({ Buffer, URL, URLSearchParams, TextDecoder, TextEncoder, fetch: fetchImpl, console, setTimeout, clearTimeout, Date, JSON, Math, Number, String, Object, Array, Promise, Error, process: processStub });
+    const context = createContext({ Buffer, URL, URLSearchParams, TextDecoder, TextEncoder, fetch: fetchImpl, console, setTimeout: setTimeoutImpl, clearTimeout, Date: dateImpl, JSON, Math, Number, String, Object, Array, Promise, Error, process: processStub });
     const synthetic = (specifier) => {
         const exports = {
             "node:http": { createServer },
-            "node:child_process": { execFile: execFileImpl, spawn: () => ({ unref() {} }) },
+            "node:child_process": { execFile: execFileImpl, spawn: spawnImpl },
             "node:crypto": { createHash, randomBytes },
             "node:fs": {
                 existsSync: existsSyncImpl,
@@ -106,7 +114,7 @@ function discoveryStubs({ installed, platform = "linux", home = mkdtempSync(join
         root,
         executable,
         platform,
-        env: isWindows ? { LOCALAPPDATA: localAppData } : {},
+        env: isWindows ? { LOCALAPPDATA: localAppData } : { AZURE_DEVOPS_CANVAS_AZURE_CLI_AUTH: "0" },
         markerPath: join(home, ".copilot", "azure-devops-canvas", "auth-preference.json"),
         homedirImpl: () => home,
         // Only AzureAuth discovery is simulated; every other path is answered by the
@@ -145,11 +153,11 @@ function execFileStub(onAzureAuth) {
     return { impl, azureAuthCalls };
 }
 
-async function startCanvas(namespace, options = {}, input = {}) {
+async function startCanvas(namespace, options = {}, input = {}, log = async () => {}) {
     namespace.setCopilotSession({
         workspacePath: tmpdir(),
         rpc: { mcp: { list: async () => [] }, metadata: { snapshot: async () => ({}) } },
-        log: async () => {},
+        log,
     });
     const entry = await namespace.startServer("test", input, options);
     const base = entry.url.replace(/\/$/, "");
@@ -2637,6 +2645,275 @@ function signInPageResponse() {
 function jsonStatusResponse(status, body, headers = {}) {
     return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json", ...headers } });
 }
+
+const CLI_FIXTURE = "opaque-cli-fixture";
+const PROJECTS_PATH = "/api/projects?organization=fabrikam";
+
+function cliTokenResponse(overrides = {}) {
+    return JSON.stringify({
+        accessToken: CLI_FIXTURE,
+        tokenType: "Bearer",
+        expires_on: Math.floor(Date.now() / 1000) + 3600,
+        ...overrides,
+    });
+}
+
+async function azureCliHarness(t, {
+    env = {
+        AZURE_DEVOPS_CANVAS_AZURE_CLI_AUTH: "1",
+        PATH: "./untrusted-bin",
+        BASH_ENV: "./untrusted-shell-startup",
+        AZURE_CONFIG_DIR: "./untrusted-cli-config",
+    },
+    platform = "linux",
+    onCall = (complete) => complete(0, cliTokenResponse()),
+    setTimeoutImpl,
+    dateImpl,
+    respond = () => jsonStatusResponse(200, { value: [{ id: "p1", name: "Widgets" }] }),
+} = {}) {
+    const stubs = discoveryStubs({ installed: false });
+    t.after(() => rmSync(stubs.home, { recursive: true, force: true }));
+    const calls = [];
+    const kills = [];
+    const logs = [];
+    const requests = [];
+    const namespace = await loadCanvasServer({
+        ...stubs,
+        env,
+        platform,
+        setTimeoutImpl,
+        dateImpl,
+        execFileImpl: execFileStub(() => assert.fail("unexpected AzureAuth invocation")).impl,
+        spawnImpl(file, argv, options) {
+            if (file === "xdg-open") return { unref() {} };
+            const child = new EventEmitter();
+            child.pid = 1234;
+            child.stdout = new PassThrough();
+            child.stderr = new PassThrough();
+            const complete = (code, stdout = "", stderr = "") => {
+                child.stdout.end(stdout);
+                child.stderr.end(stderr);
+                child.emit("close", code);
+            };
+            calls.push({ file, args: Array.from(argv), options });
+            queueMicrotask(() => onCall(complete));
+            return child;
+        },
+        killImpl: (pid, signal) => kills.push({ pid, signal }),
+        fetchImpl: (url, options) => {
+            requests.push({ url: String(url), options });
+            return respond(url, options);
+        },
+    });
+    const start = async () => {
+        const canvas = await startCanvas(namespace, {}, {}, async (message) => { logs.push(message); });
+        t.after(canvas.close);
+        return canvas;
+    };
+    return { start, calls, kills, logs, requests, home: stubs.home };
+}
+
+test("Azure CLI opt-in restores auth and authorizes requests in independent Canvas backends", async (t) => {
+    const backends = await Promise.all([azureCliHarness(t), azureCliHarness(t)]);
+    for (const { start, calls, logs, requests, home } of backends) {
+        const canvas = await start();
+        assert.equal(canvas.initial.authProcess?.provider, "azure-cli");
+        assert.equal(canvas.initial.authProcess?.mode, "silent");
+        assert.equal(canvas.initial.authProcess?.status, "running");
+        const settled = await waitForAuthProcess(canvas);
+        assert.equal(settled.auth?.isAuthenticated, true);
+        assert.equal(settled.auth.authType, "azure-cli");
+        assert.equal(settled.authProcess?.status, "succeeded");
+        assert.equal(settled.auth.azureAuthDiscovery.selected, "");
+        assert.ok(!JSON.stringify({ initial: canvas.initial, settled, logs }).includes(CLI_FIXTURE));
+
+        assert.equal(calls.length, 1);
+        const [{ file, args, options }] = calls;
+        assert.equal(file, "/usr/bin/az");
+        assert.deepEqual(args, [
+            "account", "get-access-token", "--resource", "499b84ac-1321-427f-aa17-267ca6975798",
+            "--output", "json", "--only-show-errors",
+        ]);
+        assert.equal(options.cwd, home);
+        assert.equal(options.shell, false);
+        assert.equal(options.detached, true);
+        assert.deepEqual(Array.from(options.stdio), ["ignore", "pipe", "pipe"]);
+        assert.equal(options.env.PATH, "/usr/bin:/bin");
+        assert.equal(options.env.BASH_ENV, undefined);
+        assert.equal(options.env.AZURE_CONFIG_DIR, undefined);
+
+        const projects = await authed(canvas, PROJECTS_PATH).then((response) => response.json());
+        assert.deepEqual(projects, { projects: [{ id: "p1", name: "Widgets" }] });
+        assert.equal(new URL(requests[0].url).origin, "https://dev.azure.com");
+        assert.ok(requests[0].options.headers.Authorization === `Bearer ${CLI_FIXTURE}`);
+        const insecure = await authed(canvas, "/api/projects?organization=http%3A%2F%2Fdev.azure.com%2Ffabrikam");
+        assert.equal((await insecure.json()).error, "azure_devops_invalid_organization");
+        assert.equal(requests.length, 1, "the CLI bearer is never sent over HTTP");
+        assert.equal((await canvas.config2()).auth.isAuthenticated, true);
+        assert.equal(calls.length, 1);
+    }
+});
+
+test("Azure CLI auth is on by default on Linux", async (t) => {
+    const { start, calls } = await azureCliHarness(t, { env: {} });
+    const canvas = await start();
+    assert.equal(canvas.initial.authProcess?.provider, "azure-cli");
+    assert.equal((await waitForAuthProcess(canvas)).auth?.authType, "azure-cli");
+    assert.equal(calls.length, 1);
+});
+
+test("Azure CLI auth is not attempted with the host opt-out or off Linux", async (t) => {
+    for (const options of [{ env: { AZURE_DEVOPS_CANVAS_AZURE_CLI_AUTH: "0" } }, { platform: "win32" }]) {
+        const { start, calls } = await azureCliHarness(t, options);
+        const canvas = await start();
+        assert.equal(canvas.initial.authProcess, null);
+        assert.equal(canvas.config.auth.isAuthenticated, false);
+        assert.equal(calls.length, 0);
+    }
+});
+
+test("Azure CLI failures show the standard signed-out state and never retry", async (t) => {
+    const privateOutput = "fictional-output-not-for-the-log";
+    for (const [label, expected, onCall] of [
+        ["logged out", "CLI login unavailable or expired", (done) => done(1, privateOutput, `Please run 'az login'. ${privateOutput}`)],
+        ["conditional access", "identity policy requires interaction or denied access", (done) => done(1, "", `AADSTS53003 ${privateOutput}`)],
+        ["malformed JSON", "invalid token response", (done) => done(0, privateOutput)],
+        ["invalid bearer", "invalid token response", (done) => done(0, cliTokenResponse({ accessToken: `${privateOutput}\r\n` }))],
+        ["missing expiry", "invalid token response", (done) => done(0, cliTokenResponse({ expires_on: undefined }))],
+        ["expired token", "token expired", (done) => done(0, cliTokenResponse({ expires_on: 1 }))],
+        ["excessive output", "token command output exceeded limit", (done) => done(0, "x".repeat(65_537))],
+        ["timeout", "token command timed out", () => {}],
+    ]) {
+        await t.test(label, async (t) => {
+            const { start, calls, kills, logs } = await azureCliHarness(t, {
+                onCall,
+                ...(label === "timeout" && {
+                    setTimeoutImpl: (callback, ms) => {
+                        assert.ok(ms > 0 && ms < 30_000);
+                        return setTimeout(callback, 0);
+                    },
+                }),
+            });
+            const canvas = await start();
+            const terminal = await waitForAuthProcess(canvas);
+            assert.equal(terminal.authProcess?.status, "failed");
+            assert.equal(terminal.auth?.isAuthenticated, false);
+            assert.match(terminal.authProcess.output, /Sign in with Microsoft/);
+            assert.ok(logs.some((message) => message.includes(expected)));
+            assert.ok(!JSON.stringify({ terminal, logs }).includes(privateOutput));
+            assert.equal((await canvas.configResponse()).authProcess, null);
+            assert.equal(calls.length, 1);
+            if (label === "timeout" || label === "excessive output") {
+                assert.deepEqual(kills, [{ pid: -1234, signal: "SIGKILL" }]);
+            }
+        });
+    }
+});
+
+test("Microsoft OAuth still works after silent Azure CLI login fails", async (t) => {
+    const { start, calls, requests } = await azureCliHarness(t, {
+        onCall: (done) => done(1, "", "Please run 'az login'."),
+        respond(url) {
+            if (new URL(url).pathname.endsWith("/token")) {
+                return jsonStatusResponse(200, { access_token: "mock-browser-credential", expires_in: 3600 });
+            }
+            return jsonStatusResponse(200, { value: [] });
+        },
+    });
+    const canvas = await start();
+    assert.equal((await waitForAuthProcess(canvas)).auth?.isAuthenticated, false);
+    const { authProcess } = await authed(canvas, "/api/auth/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider: "microsoft" }),
+    }).then((response) => response.json());
+    const authorize = new URL(authProcess.authorizationUrl);
+    const callback = new URL(authProcess.redirectUri);
+    callback.searchParams.set("state", authorize.searchParams.get("state"));
+    callback.searchParams.set("code", "fixture-code");
+    const callbackResponse = await fetch(callback);
+    assert.equal(callbackResponse.status, 200);
+    await callbackResponse.text();
+    assert.equal((await canvas.authStatus()).auth?.authType, "microsoft");
+    assert.equal((await authed(canvas, PROJECTS_PATH)).status, 200);
+    assert.ok(requests[1].options.headers.Authorization === "Bearer mock-browser-credential");
+    assert.equal(calls.length, 1);
+});
+
+test("a rejected Azure CLI sign-in clears the token without retry or diagnostics from the response", async (t) => {
+    const { start, calls, logs, requests } = await azureCliHarness(t, {
+        respond: () => jsonStatusResponse(401, { message: "fictional-ADO-private-detail" }),
+    });
+    const canvas = await start();
+    assert.equal((await waitForAuthProcess(canvas)).auth?.isAuthenticated, true);
+    const rejection = await authed(canvas, PROJECTS_PATH).then((response) => response.json());
+    assert.equal(rejection.error, "azure_devops_authentication_rejected");
+    assert.equal((await canvas.authStatus()).auth?.isAuthenticated, false);
+    assert.equal((await canvas.configResponse()).authProcess, null);
+    const subsequent = await authed(canvas, PROJECTS_PATH);
+    assert.equal(subsequent.status, 400);
+    assert.equal((await subsequent.json()).error, "azure_devops_authentication_rejected");
+    assert.equal(requests.length, 1, "rejection neither replays the request nor reuses the bearer");
+    assert.equal(calls.length, 1);
+    assert.ok(logs.some((message) => message.includes("rejected Azure CLI sign-in (HTTP 401)")));
+    assert.ok(!JSON.stringify({ rejection, logs }).includes("fictional-ADO-private-detail"));
+    assert.ok(!JSON.stringify({ rejection, logs }).includes(CLI_FIXTURE));
+});
+
+test("Azure CLI permission errors stay signed in and redact any echoed bearer", async (t) => {
+    const { start } = await azureCliHarness(t, {
+        respond: () => jsonStatusResponse(403, { message: `Access denied for Bearer ${CLI_FIXTURE}` }),
+    });
+    const canvas = await start();
+    assert.equal((await waitForAuthProcess(canvas)).auth?.isAuthenticated, true);
+    const body = await authed(canvas, PROJECTS_PATH).then((response) => response.json());
+    assert.equal(body.error, "azure_devops_request_failed");
+    assert.match(body.message, /Access denied for Bearer \[redacted\]/);
+    assert.equal((await canvas.authStatus()).auth?.isAuthenticated, true);
+});
+
+test("Azure CLI expiry in an open Canvas returns to sign-in without reacquiring", async (t) => {
+    const expiry = Math.floor(Date.now() / 1000) + 60;
+    let now = (expiry - 1) * 1000;
+    const { start, calls, requests, logs } = await azureCliHarness(t, {
+        dateImpl: class extends Date { static now() { return now; } },
+        onCall: (complete) => complete(0, cliTokenResponse({ expires_on: expiry })),
+    });
+    const canvas = await start();
+    assert.equal((await waitForAuthProcess(canvas)).auth?.isAuthenticated, true);
+    now = expiry * 1000;
+    const response = await authed(canvas, PROJECTS_PATH);
+    assert.equal((await response.json()).error, "azure_devops_authentication_rejected");
+    assert.equal((await canvas.config2()).auth.isAuthenticated, false);
+    assert.equal(calls.length, 1);
+    assert.equal(requests.length, 0);
+    assert.ok(logs.some((message) => message.includes("Azure CLI sign-in expired")));
+});
+
+test("Canvas sign-out suppresses Azure CLI reuse across panels, including in-flight acquisition", async (t) => {
+    for (const inFlight of [false, true]) {
+        let finish;
+        const { start, calls, kills, requests } = await azureCliHarness(t, {
+            onCall(complete) {
+                finish = () => complete(0, cliTokenResponse());
+                if (!inFlight) finish();
+            },
+        });
+        const first = await start();
+        if (!inFlight) assert.equal((await waitForAuthProcess(first)).auth?.isAuthenticated, true);
+        const second = await start();
+        if (inFlight) assert.equal(second.initial.authProcess?.status, "running");
+        assert.equal((await first.signOut()).auth?.isAuthenticated, false);
+        if (inFlight) finish();
+        assert.equal((await second.authStatus()).auth?.isAuthenticated, false);
+        assert.equal((await first.configResponse()).authProcess, null);
+        assert.equal((await second.configResponse()).authProcess, null);
+        assert.equal((await authed(second, PROJECTS_PATH)).status, 400);
+        assert.equal(requests.length, 0);
+        assert.equal(calls.length, 1, "sign-out does not run az logout or start another acquisition");
+        assert.deepEqual(kills, inFlight ? [{ pid: -1234, signal: "SIGKILL" }] : []);
+    }
+});
 
 test("an anonymous sign-in page is reported as a rejected sign-in, not as an empty project list", async () => {
     const { canvas, logs } = await rejectionCanvas(() => signInPageResponse());

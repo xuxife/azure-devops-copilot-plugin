@@ -860,10 +860,11 @@ async function finishSilentAuthentication(authProcess) {
     if (data.auth) {
         currentConfig.auth = data.auth;
     }
+    const provider = authProcess.provider === "azure-cli" ? "Azure CLI" : "AzureAuth";
     if (data.authProcess?.status === "succeeded") {
-        addLog("trace", "Silent AzureAuth sign-in succeeded.");
+        addLog("trace", `Silent ${provider} sign-in succeeded.`);
     } else {
-        addLog("trace", "Silent AzureAuth sign-in was unavailable; showing sign-in options.");
+        addLog("trace", `Silent ${provider} sign-in was unavailable; showing sign-in options.`);
     }
 }
 
