@@ -319,3 +319,26 @@ test("a connection that could not be written is reported, not reported as saved"
         (error) => error.code === "azure_devops_connection_write_failed",
     );
 });
+
+test("a URL-only deep link is its own connection", async () => {
+    const { home } = withHome();
+    const { resolveConnections, writeConnectionPreference } = await loadConnection(home);
+    writeConnectionPreference({ organization: "fabrikam" });
+    const [pullRequest, ...rest] = resolveConnections({
+        input: { pullRequestUrl: "https://dev.azure.com/contoso/widgets/_git/repo/pullrequest/42" },
+        remote: null,
+    });
+    assert.equal(rest.length, 0);
+    assert.equal(pullRequest.source, "input");
+    assert.equal(pullRequest.organization, "contoso");
+    assert.equal(pullRequest.project, "widgets");
+    assert.equal(pullRequest.repositoryId, "repo");
+
+    const [workItem] = resolveConnections({
+        input: { workItemUrl: "https://contoso.visualstudio.com/widgets/_workitems/edit/7" },
+        remote: null,
+    });
+    assert.equal(workItem.source, "input");
+    assert.equal(workItem.organization, "contoso");
+    assert.equal(workItem.project, "widgets");
+});

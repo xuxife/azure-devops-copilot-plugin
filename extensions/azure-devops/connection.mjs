@@ -20,6 +20,8 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { normalizeString } from "./common.mjs";
+import { parsePullRequestUrl } from "./pull-request.mjs";
+import { parseWorkItemUrl } from "./work-item.mjs";
 
 const CONNECTION_FILE_VERSION = 1;
 
@@ -174,8 +176,17 @@ export function savedConnections(record = readConnectionPreference()) {
 // work item names its own organization, so it wins outright and is the only
 // connection. That keeps every existing deep-link path behaving exactly as it
 // did before connections existed.
+// A URL-only deep link names its organization and project inside the URL, so it
+// is parsed here; otherwise the canvas would resolve no connection and reject the
+// follow-up requests for the very item it was opened on.
+function inputDeepLinkConnection(input) {
+    return normalizeConnection(input) ||
+        normalizeConnection(parsePullRequestUrl(input?.pullRequestUrl)) ||
+        normalizeConnection(parseWorkItemUrl(input?.workItemUrl));
+}
+
 export function resolveConnections({ input, remote, record } = {}) {
-    const inputConnection = normalizeConnection(input);
+    const inputConnection = inputDeepLinkConnection(input);
     if (inputConnection) {
         return [{
             ...inputConnection,
